@@ -120,6 +120,9 @@
   table.t th{ text-align:left; font-size:11.5px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); border-bottom:1px solid var(--border); padding:6px; }
   table.t td{ border-bottom:1px solid var(--border); padding:8px 6px; vertical-align:top; }
   .hidden{ display:none !important; }
+  .tiles{ display:grid; grid-template-columns:repeat(auto-fill,minmax(170px,1fr)); gap:10px; margin-bottom:14px; }
+  .tile{ background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:12px 14px; }
+  .tile .tv{ font-size:22px; font-weight:700; margin:2px 0; font-variant-numeric:tabular-nums; }
   main a:not(.btn):not(.item){ color:var(--accent2); }
   .thumb{ width:54px; height:54px; border-radius:10px; object-fit:cover; background:var(--surface-2); border:1px solid var(--border); flex:none; display:inline-flex; align-items:center; justify-content:center; color:var(--muted); font-size:20px; }
   .thumb.big{ width:132px; height:132px; font-size:34px; cursor:zoom-in; }
@@ -339,10 +342,12 @@
     const tabs = [['#/work','My work']];
     if (ME.supervisor) tabs.push(['#/board','All jobs'], ['#/new','+ New job']);
     tabs.push(['#/products','Products']);
+    if (ME.supervisor) tabs.push(['#/shop','Shop & stock'], ['#/laser','Laser']);
     tabs.push(['#/bench', ME.supervisor ? 'Tools & bench' : 'My bench']);
     tabs.push(['#/kpi', ME.supervisor ? 'Hours & KPIs' : 'My hours']);
     if (ME.supervisor) tabs.push(['#/team','Team']);
-    const cur = location.hash.split('/').slice(0,2).join('/') || '#/work';
+    let cur = location.hash.split('/').slice(0,2).join('/') || '#/work';
+    if (/^#\/laser/.test(cur)) cur = '#/laser';
     $('tabs').innerHTML = tabs.map(([h,t])=>`<a href="${h}" class="${cur===h?'active':''}">${t}</a>`).join('');
   }
   async function boot(){
@@ -366,8 +371,8 @@
   function route(){
     nav();
     const [, page, id] = location.hash.split('/');
-    const go = { bench:pageBench, kpi:pageKpi, work:pageWork, board:pageBoard, new:pageNewJob, job:()=>pageJob(id), products:pageProducts, product:()=>pageProduct(id), team:pageTeam }[page || 'work'] || pageWork;
-    if (['board','new','team'].includes(page) && !ME.supervisor) return pageWork();
+    const go = { bench:pageBench, kpi:pageKpi, work:pageWork, board:pageBoard, new:pageNewJob, job:()=>pageJob(id), products:pageProducts, product:()=>pageProduct(id), team:pageTeam, shop:pageShop, shopitem:()=>pageShopItem(id), laser:pageLaser, lasernew:pageLaserNew, laserjob:()=>pageLaserJob(id), laserset:pageLaserSettings, laserowner:pageLaserOwner, laserreport:pageLaserReport }[page || 'work'] || pageWork;
+    if (['board','new','team','shop','shopitem','laser','lasernew','laserjob','laserset','laserowner','laserreport'].includes(page) && !ME.supervisor) return pageWork();
     app.innerHTML = '<p class="hint">Loading…</p>';
     go().catch(e => { app.innerHTML = `<div class="card"><p>${esc(e.message)}</p></div>`; });
   }
@@ -903,6 +908,529 @@
         toast('Product saved.'); route();
       } catch(err){ toast(err.message, true); b.disabled = false; }
     });
+  }
+
+  // ---------- Shop catalogue & stock (supervisor) ----------
+  const CATS = [['ring','Ring'],['pendant','Pendant'],['necklace','Necklace'],['bracelet','Bracelet'],['earrings','Earrings'],['set','Set'],['charm','Charm'],['other','Other']];
+  const STOCK_ST = [['in_stock','In stock'],['on_display','On display'],['reserved','Reserved'],['sold','Sold'],['returned','Returned'],['written_off','Written off']];
+  const money = n => n==null ? '' : 'R ' + Number(n).toLocaleString('en-ZA', {minimumFractionDigits:0, maximumFractionDigits:2});
+  const pubImg = (u, cls) => u ? `<img class="thumb ${cls||''}" src="${esc(u)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">` : `<span class="thumb none ${cls||''}" aria-hidden="true">◇</span>`;
+  async function shrinkImage(file){
+    try {
+      const bmp = await createImageBitmap(file); const max = 1600; const k = Math.min(1, max / Math.max(bmp.width, bmp.height));
+      const c = document.createElement('canvas'); c.width = Math.round(bmp.width*k); c.height = Math.round(bmp.height*k);
+      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+      const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.86));
+      return blob || file;
+    } catch(e){ return file; }
+  }
+  async function uploadShopImage(file, folder){
+    if (!file) return null;
+    if (!/^image\//.test(file.type)) throw new Error('Please choose a photo (JPG, PNG or WebP).');
+    const blob = await shrinkImage(file);
+    const path = folder.replace(/[^A-Za-z0-9_-]+/g,'_') + '/' + Date.now() + '.jpg';
+    const r = await fetch(CRM.url+'/storage/v1/object/shop-images/'+path, { method:'POST', headers:{ apikey:CRM.key, Authorization:'Bearer '+(await token()), 'Content-Type': blob.type || 'image/jpeg' }, body:blob });
+    if (!r.ok){ const j = await r.json().catch(()=>({})); throw new Error('Photo upload failed: '+(j.message||r.status)); }
+    return CRM.url + '/storage/v1/object/public/shop-images/' + path;
+  }
+  function priceRange(vs){
+    const p = (vs||[]).filter(v=>v.active && v.price!=null).map(v=>Number(v.price));
+    if (!p.length) return 'Enquire for price';
+    const lo = Math.min(...p), hi = Math.max(...p);
+    return lo===hi ? money(lo) : money(lo)+' – '+money(hi);
+  }
+
+  async function pageShop(){
+    const [items, stock] = await Promise.all([
+      api('GET', 'catalogue_items?select=*,catalogue_variants(price,active,image_url),products(product_no)&order=sort_order,name'),
+      api('GET', 'stock_pieces?select=*,catalogue_items(item_no,name),jobs(job_no)&order=created_at.desc&limit=300') ]);
+    const live = stock.filter(x=>['in_stock','on_display','reserved'].includes(x.status));
+    const count = id => live.filter(x=>x.item_id===id && x.status!=='reserved').length;
+    app.innerHTML = `<div class="spread"><h2 style="margin:4px 0;">Shop &amp; stock</h2><a class="btn primary small" href="#/shopitem/new">+ New shop item</a></div>
+      <p class="hint">What you publish here is what the ISS_Sales shop shows: names, photos, metals and retail prices. Trade prices, costs and stock numbers never leave the CRM.</p>
+      <div class="section-title">Shop items · ${items.length}</div>
+      <div class="list">${items.length ? items.map(i=>{
+        const img = i.image_url || ((i.catalogue_variants||[]).find(v=>v.image_url)||{}).image_url;
+        return `<a class="item" href="#/shopitem/${i.id}"><span class="with-thumb">${pubImg(img)}<span><span class="t"><span class="mono">${esc(i.item_no)}</span> ${esc(i.name)}</span>
+          <div class="meta">${esc((CATS.find(c=>c[0]===i.category)||[,i.category])[1])} · ${i.sale_type==='ready_to_sell'?'Ready to sell · '+count(i.id)+' in stock':'Made to order'} · ${esc(priceRange(i.catalogue_variants))}${i.products?' · design <span class="mono">'+esc(i.products.product_no)+'</span>':''}</div></span></span>
+          <span class="pill ${i.published?'ok':'wait'}">${i.published?'In the shop':'Hidden'}</span></a>`; }).join('') : '<div class="empty">No shop items yet.</div>'}</div>
+      <div class="spread" style="margin-top:18px;"><div class="section-title" style="margin:0;">Stock · ${live.length} piece${live.length===1?'':'s'} on hand</div><button class="btn small" type="button" id="st-addbtn">+ Add stock piece</button></div>
+      <p class="hint">A job with no client order that is <strong>Filed in Safe</strong> becomes a stock piece by itself. Use + Add for pieces you already have.</p>
+      <div class="card hidden" id="st-add"><div class="grid g3">
+        <div class="field"><label>Shop item</label><select id="st-item"><option value="">— none —</option>${items.map(i=>`<option value="${i.id}">${esc(i.item_no+' '+i.name)}</option>`).join('')}</select></div>
+        <div class="field"><label>Description</label><input type="text" id="st-desc" placeholder="e.g. Garnet ring, size N"></div>
+        <div class="field"><label>Metal</label><input type="text" id="st-metal" placeholder="e.g. Silver"></div>
+        <div class="field"><label>Size</label><input type="text" id="st-size"></div>
+        <div class="field"><label>Weight (g)</label><input type="number" step="0.001" id="st-w"></div>
+        <div class="field"><label>Cost price (R)</label><input type="number" step="0.01" id="st-cost"><span class="note">Private. Never shown in the shop.</span></div>
+        <div class="field"><label>Where is it?</label><input type="text" id="st-loc" placeholder="e.g. Safe, drawer 2"></div></div>
+        <div class="row" style="margin-top:10px;"><button class="btn primary small" type="button" id="st-save">Save stock piece</button></div></div>
+      <div class="card" style="padding:0;overflow:auto;">${stock.length ? `<table class="t"><thead><tr><th>Stock no.</th><th>Piece</th><th>Metal / weight</th><th>Where</th><th>Status</th></tr></thead><tbody>${stock.map(x=>`<tr>
+        <td class="mono">${esc(x.stock_no)}</td>
+        <td>${esc(x.description||'')}${x.catalogue_items?'<div class="meta">'+esc(x.catalogue_items.item_no+' '+x.catalogue_items.name)+'</div>':''}${x.jobs?'<div class="meta">Made in '+esc(x.jobs.job_no)+'</div>':''}</td>
+        <td>${esc(x.metal||'')}${x.weight_g!=null?' · '+x.weight_g+' g':''}${x.size?'<div class="meta">Size '+esc(x.size)+'</div>':''}</td>
+        <td><input type="text" data-sloc="${x.id}" value="${esc(x.location||'')}" style="min-width:120px;"></td>
+        <td><select data-sst="${x.id}">${STOCK_ST.map(([v,t])=>`<option value="${v}" ${x.status===v?'selected':''}>${t}</option>`).join('')}</select>
+          ${!x.item_id && items.length ? `<select data-sitem="${x.id}" style="margin-top:4px;"><option value="">Link to shop item…</option>${items.map(i=>`<option value="${i.id}">${esc(i.item_no+' '+i.name)}</option>`).join('')}</select>`:''}</td></tr>`).join('')}</tbody></table>` : '<div class="empty">No stock pieces yet.</div>'}</div>`;
+    $('st-addbtn').addEventListener('click', ()=>$('st-add').classList.toggle('hidden'));
+    $('st-save').addEventListener('click', async e=>{
+      const b = e.target; b.disabled = true;
+      try {
+        const desc = sOrNull($('st-desc').value), item = $('st-item').value || null;
+        if (!desc && !item){ toast('Choose a shop item or describe the piece.', true); b.disabled=false; return; }
+        const r = await api('POST', 'stock_pieces?select=stock_no', { item_id:item, description: desc || ($('st-item').selectedOptions[0].textContent.replace(/^CAT-\d+\s*/,'')), metal:sOrNull($('st-metal').value), size:sOrNull($('st-size').value),
+          weight_g:nOrNull($('st-w').value), cost_price:nOrNull($('st-cost').value), location:sOrNull($('st-loc').value) });
+        toast('Saved as '+r[0].stock_no+'.'); route();
+      } catch(err){ toast(err.message, true); b.disabled = false; }
+    });
+    const patch = async (id, body, msg) => { try { await api('PATCH', `stock_pieces?id=eq.${id}`, body); toast(msg); } catch(err){ toast(err.message, true); } };
+    app.querySelectorAll('[data-sst]').forEach(sel=>sel.addEventListener('change', async ()=>{ await patch(sel.dataset.sst, { status:sel.value, sold_on: sel.value==='sold' ? today() : null }, 'Status saved.'); route(); }));
+    app.querySelectorAll('[data-sloc]').forEach(inp=>inp.addEventListener('change', ()=>patch(inp.dataset.sloc, { location:sOrNull(inp.value) }, 'Location saved.')));
+    app.querySelectorAll('[data-sitem]').forEach(sel=>sel.addEventListener('change', async ()=>{ if (sel.value){ await patch(sel.dataset.sitem, { item_id:sel.value }, 'Linked.'); route(); } }));
+  }
+
+  async function pageShopItem(id){
+    const isNew = id === 'new';
+    const [rows, designs, stock] = await Promise.all([
+      isNew ? Promise.resolve([{ name:'', category:'ring', sale_type:'made_to_order', sizes:[], published:false, in_trade:true, sort_order:100, catalogue_variants:[] }])
+            : api('GET', `catalogue_items?id=eq.${id}&select=*,catalogue_variants(*)`),
+      api('GET', 'products?select=id,product_no,name&order=product_no.desc&limit=300'),
+      isNew ? Promise.resolve([]) : api('GET', `stock_pieces?item_id=eq.${id}&select=stock_no,status,metal,size,weight_g,location&order=created_at.desc`) ]);
+    const it = rows[0]; if (!it){ app.innerHTML = '<div class="card">Shop item not found.</div>'; return; }
+    let vars = (it.catalogue_variants||[]).slice().sort((a,b)=>a.sort_order-b.sort_order).map(v=>({...v}));
+    if (!vars.length) vars.push({ metal_key:'', label:'Sterling Silver', price:null, trade_price:null, image_url:null, active:true, _new:true });
+    const removed = [];
+    const varRow = (v, k) => `<div class="sub" data-v="${k}"><div class="grid g4">
+        <div class="field"><label>Metal / option</label><input type="text" data-vf="label" value="${esc(v.label||'')}" placeholder="e.g. 9ct Gold"></div>
+        <div class="field"><label>Shop price (R)</label><input type="number" step="0.01" data-vf="price" value="${v.price??''}" placeholder="empty = enquire"></div>
+        <div class="field"><label>Trade price (R)</label><input type="number" step="0.01" data-vf="trade_price" value="${v.trade_price??''}"><span class="note">Private</span></div>
+        <div class="field"><label>Photo for this metal</label><div class="with-thumb">${pubImg(v.image_url)}<input type="file" accept="image/*" data-vfile></div>${v._file?'<span class="note">New photo chosen: '+esc(v._file.name)+'</span>':''}</div></div>
+        <div class="row" style="margin-top:6px;"><label class="check"><input type="checkbox" data-vf="active" ${v.active!==false?'checked':''}> Offered</label><button class="btn ghost small" type="button" data-vdel="${k}">Remove</button></div></div>`;
+    const render = () => {
+      const sizesText = (it.sizes||[]).map(z=>z.range ? `${z.label} | ${z.range}` : z.label).join('\n');
+      app.innerHTML = `<div class="card"><div class="spread"><div class="with-thumb">${pubImg(it.image_url, 'big')}<div><div class="meta">${isNew?'New shop item':'Shop item'}</div><h2 style="font-size:22px;" class="mono">${esc(it.item_no||'number given on save')}</h2></div></div>
+          <span class="pill ${it.published?'ok':'wait'}">${it.published?'In the shop':'Hidden'}</span></div>
+        <div class="grid g3" style="margin-top:12px;">
+          <div class="field"><label>Name</label><input type="text" id="si-name" value="${esc(it.name||'')}"></div>
+          <div class="field"><label>Type</label><select id="si-cat">${CATS.map(([v,t])=>`<option value="${v}" ${it.category===v?'selected':''}>${t}</option>`).join('')}</select></div>
+          <div class="field"><label>Label on the photo</label><input type="text" id="si-tag" value="${esc(it.tag||'')}" placeholder="e.g. New, Bestseller, Limited"></div>
+          <div class="field"><label>How it's sold</label><select id="si-sale"><option value="made_to_order" ${it.sale_type==='made_to_order'?'selected':''}>Made to order</option><option value="ready_to_sell" ${it.sale_type==='ready_to_sell'?'selected':''}>Ready to sell (from stock)</option></select></div>
+          <div class="field"><label>Design (product number)</label><select id="si-prod"><option value="">— none —</option>${designs.map(d=>`<option value="${d.id}" ${it.product_id===d.id?'selected':''}>${esc(d.product_no+' '+d.name)}</option>`).join('')}</select></div>
+          <div class="field"><label>Order in the shop</label><input type="number" id="si-sort" value="${it.sort_order??100}"><span class="note">Lower numbers show first.</span></div></div>
+        <div class="field" style="margin-top:12px;"><label>Description</label><textarea id="si-desc">${esc(it.description||'')}</textarea></div>
+        <div class="grid g2" style="margin-top:12px;">
+          <div class="field"><label>Main photo</label><input type="file" accept="image/*" id="si-img"><span class="note">Resized automatically for the shop. Anyone can see shop photos, so use product photos only.</span></div>
+          <div class="field"><label>Sizes (optional, one per line)</label><textarea id="si-sizes" placeholder="Newborn – 6 months | 10 cm – 11 cm">${esc(sizesText)}</textarea><span class="note">Size name, then | and the measurement.</span></div></div>
+        <div class="row" style="margin-top:10px;"><label class="check"><input type="checkbox" id="si-pub" ${it.published?'checked':''}> Show in the shop</label><label class="check"><input type="checkbox" id="si-trade" ${it.in_trade!==false?'checked':''}> Show in the trade catalogue</label></div></div>
+      <div class="card"><h2>Metals and prices</h2><p class="hint">Each metal can have its own price and photo. Leave the shop price empty to show "Enquire for price".</p>
+        <div id="si-vars">${vars.map(varRow).join('')}</div><button class="btn small" type="button" id="si-addv">+ Add metal</button></div>
+      ${isNew?'':`<div class="card"><h2>Stock of this item</h2>${stock.length?'<table class="t"><thead><tr><th>Stock no.</th><th>Metal</th><th>Size</th><th>Weight</th><th>Where</th><th>Status</th></tr></thead><tbody>'+stock.map(x=>`<tr><td class="mono">${esc(x.stock_no)}</td><td>${esc(x.metal||'')}</td><td>${esc(x.size||'')}</td><td class="mono">${x.weight_g!=null?x.weight_g+' g':''}</td><td>${esc(x.location||'')}</td><td>${esc((STOCK_ST.find(s=>s[0]===x.status)||[,x.status])[1])}</td></tr>`).join('')+'</tbody></table>':'<p class="hint">None yet.</p>'}
+        ${it.product_id?'<div class="row" style="margin-top:10px;"><button class="btn small" type="button" id="si-make">Make one for stock</button><span class="note">Starts a workshop job for this design with no client order. When it is Filed in Safe it appears here.</span></div>':''}</div>`}
+      <div class="row" style="margin-bottom:24px;"><button class="btn primary" type="button" id="si-save">Save</button><a class="btn ghost" href="#/shop">Back</a>${isNew?'':'<button class="btn ghost" type="button" id="si-del">Delete item</button>'}</div>`;
+      if (it._imgFile){ const dt = new DataTransfer(); dt.items.add(it._imgFile); $('si-img').files = dt.files; }
+      app.querySelectorAll('[data-vdel]').forEach(b=>b.addEventListener('click', ()=>{ readAll(); const v = vars.splice(Number(b.dataset.vdel),1)[0]; if (v && v.id) removed.push(v.id); render(); }));
+      $('si-addv').addEventListener('click', ()=>{ readAll(); vars.push({ label:'', price:null, trade_price:null, active:true, _new:true }); render(); });
+      $('si-save').addEventListener('click', save);
+      if ($('si-del')) $('si-del').addEventListener('click', async ()=>{
+        if (!confirm('Delete '+it.item_no+' '+it.name+' from the catalogue? Stock pieces stay, but lose their link to it. To only hide it from the shop, untick "Show in the shop" instead.')) return;
+        try { await api('DELETE', `catalogue_items?id=eq.${it.id}`); toast('Deleted.'); location.hash = '#/shop'; } catch(e){ toast(e.message, true); }
+      });
+      if ($('si-make')) $('si-make').addEventListener('click', async e=>{
+        e.target.disabled = true;
+        try { const r = await api('POST', 'jobs?select=id,job_no', { title: it.name+' (for stock)', product_id: it.product_id, needs_design:false, resin_print:true, route:'in_house', method:'cast', needs_plating:false });
+          toast(r[0].job_no+' started. Check "Change how it\'s made" on the job.'); location.hash = '#/job/'+r[0].id; }
+        catch(err){ toast(err.message, true); e.target.disabled = false; }
+      });
+    };
+    function readAll(){
+      readVars();
+      Object.assign(it, { name:$('si-name').value, category:$('si-cat').value, tag:$('si-tag').value, sale_type:$('si-sale').value, product_id:$('si-prod').value||null,
+        sort_order:$('si-sort').value, description:$('si-desc').value, published:$('si-pub').checked, in_trade:$('si-trade').checked,
+        sizes: $('si-sizes').value.split('\n').map(l=>l.trim()).filter(Boolean).map(l=>{ const [label, range] = l.split('|').map(x=>x.trim()); return { label, range: range||'' }; }) });
+      if ($('si-img').files[0]) it._imgFile = $('si-img').files[0];
+    }
+    const keyOf = l => String(l||'').toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_|_$/g,'') || 'option';
+    function readVars(){
+      app.querySelectorAll('[data-v]').forEach(box=>{
+        const v = vars[Number(box.dataset.v)]; if (!v) return;
+        v.label = box.querySelector('[data-vf=label]').value.trim();
+        v.price = nOrNull(box.querySelector('[data-vf=price]').value);
+        v.trade_price = nOrNull(box.querySelector('[data-vf=trade_price]').value);
+        v.active = box.querySelector('[data-vf=active]').checked;
+        const f = box.querySelector('[data-vfile]').files[0]; if (f) v._file = f;
+      });
+    }
+    async function save(e){
+      const b = e.target; readVars();
+      const name = $('si-name').value.trim();
+      if (!name){ toast('The item needs a name.', true); return; }
+      const vs = vars.filter(v=>v.label);
+      if (!vs.length){ toast('Add at least one metal or option, e.g. "Sterling Silver" or "As shown".', true); return; }
+      const keys = vs.map(v=>v.metal_key && !v._new ? v.metal_key : keyOf(v.label));
+      if (new Set(keys).size !== keys.length){ toast('Two metals have the same name. Please make each one different.', true); return; }
+      if (vs.some(v=>v.price!=null && v.price<0)){ toast('Prices can\'t be negative.', true); return; }
+      const sizes = $('si-sizes').value.split('\n').map(l=>l.trim()).filter(Boolean).map((l,i)=>{ const [lab, range] = l.split('|').map(x=>x.trim()); return { key: keyOf(lab)+'_'+i, label: lab, range: range||'' }; });
+      b.disabled = true;
+      try {
+        const body = { name, category:$('si-cat').value, tag:sOrNull($('si-tag').value), sale_type:$('si-sale').value, product_id:$('si-prod').value||null,
+          sort_order: nOrNull($('si-sort').value) ?? 100, description:sOrNull($('si-desc').value), sizes, published:$('si-pub').checked, in_trade:$('si-trade').checked };
+        const imgF = $('si-img').files[0] || it._imgFile;
+        let itemId = it.id, itemNo = it.item_no;
+        if (isNew){ const r = await api('POST', 'catalogue_items?select=id,item_no', body); itemId = r[0].id; itemNo = r[0].item_no; }
+        if (imgF) body.image_url = await uploadShopImage(imgF, itemNo);
+        if (!isNew || imgF) await api('PATCH', `catalogue_items?id=eq.${itemId}`, body);
+        for (const rid of removed) await api('DELETE', `catalogue_variants?id=eq.${rid}`);
+        for (let i = 0; i < vs.length; i++){
+          const v = vs[i];
+          const vb = { label:v.label, price:v.price, trade_price:v.trade_price, active:v.active, sort_order:i };
+          if (v._file) vb.image_url = await uploadShopImage(v._file, itemNo+'/'+keyOf(v.label));
+          if (v.id) await api('PATCH', `catalogue_variants?id=eq.${v.id}`, vb);
+          else await api('POST', 'catalogue_variants', { ...vb, item_id:itemId, metal_key:keys[i] });
+        }
+        toast((isNew?'Created ':'Saved ')+itemNo+'.');
+        if (isNew) location.hash = '#/shopitem/'+itemId; else route();
+      } catch(err){ toast(err.message, true); b.disabled = false; }
+    }
+    render();
+  }
+
+  // ---------- Laser engraving & cutting (supervisor) ----------
+  const L_STATUS = [['enquiry','Enquiry'],['quoted','Quoted'],['approved','Approved'],['file_prep','File prep'],['engraving','Engraving'],['quality_check','Quality check'],['ready','Ready for collection'],['collected','Collected']];
+  const L_LABEL = Object.fromEntries([...L_STATUS, ['lost','Lost']]);
+  const L_SOURCES = [['trade_visit','Trade visit'],['google','Google'],['facebook','Facebook'],['video','Video'],['partner','Partner'],['walk_in','Walk-in'],['networking_event','Networking event'],['instagram','Instagram'],['referral','Referral'],['website','Website'],['other','Other']];
+  const L_SEGMENTS = [['trade_jeweller','Trade – jeweller'],['trade_maker','Trade – maker'],['trade_trophy','Trade – trophy shop'],['gift','Gift'],['corporate','Corporate'],['school_club','School / club'],['pet','Pet'],['wedding','Wedding']];
+  const L_SERVICES = [['engraving','Engraving'],['marking','Marking'],['cutting','Fine metal cutting'],['fixed_item','Fixed-price item']];
+  const lname = (list, v) => (list.find(x=>x[0]===v)||[,v||'—'])[1];
+  const PICKUP_URL = 'https://infinitysparklestudios.github.io/ISS_Sales/pickup.html';
+  const clientName = c => c ? ([c.first_name, c.last_name].filter(Boolean).join(' ') + (c.business_name ? ' · '+c.business_name : '')) : '';
+  const laserPrice = j => j.price_override != null ? Number(j.price_override) : Number(j.quote_total||0);
+  function laserTabs(cur){
+    const t = [['#/laser','Jobs'],['#/lasernew','+ New enquiry'],['#/laserset','Prices & settings'],['#/laserowner','Machine owner'],['#/laserreport','Monthly report']];
+    return `<div class="tabs-mini" style="flex-wrap:wrap;">${t.map(([h,l])=>`<button type="button" class="${cur===h?'on':''}" onclick="location.hash='${h}'">${l}</button>`).join('')}</div>`;
+  }
+  // Same sums as the database uses, so the preview matches the saved quote
+  function laserQuote(s, tiers, j){
+    const trade = !!j.is_trade && s.trade_rate_per_min != null;
+    const rate = Number(trade ? s.trade_rate_per_min : s.rate_per_min);
+    const mins = (Number(j.minutes_each)||0) * (Number(j.quantity)||1);
+    const billed = j.service==='fixed_item' ? mins : Math.max(mins, Number(s.min_minutes)||0);
+    const q = Number(j.quantity)||1;
+    const tier = j.service==='marking' ? tiers.filter(t=>q>=t.min_qty && (t.max_qty==null || q<=t.max_qty)).sort((a,b)=>b.min_qty-a.min_qty)[0] : null;
+    const each = tier && tier.price_each!=null ? Number(tier.price_each) : null;
+    const machine = each!=null ? +(each*q).toFixed(2) : +(billed*rate).toFixed(2);
+    const material = +((Number(j.material_cost_each)||0) * q).toFixed(2);
+    const block = Number(s.design_block_min)||15;
+    const design = +(Math.ceil((Number(j.design_minutes)||0)/block)*block/60*(Number(s.design_rate_per_hour)||0)).toFixed(2);
+    const setup = j.custom_setup ? Number(s.setup_fee_custom)||0 : 0;
+    return { rate, mins, billed: each!=null ? mins : billed, machine, material, each, qty:q, design, setup, total: +(machine+material+design+setup).toFixed(2) };
+  }
+  function quoteRows(q, j){
+    const r = (a,b) => `<tr><td>${a}</td><td class="mono" style="text-align:right;">${b}</td></tr>`;
+    const rate2 = n => 'R ' + Number(n).toLocaleString('en-ZA', {minimumFractionDigits:2, maximumFractionDigits:2});
+    return `<table class="t">${q.each!=null ? r(`Batch marking: ${q.qty} × ${money(q.each)} each`, money(q.machine))
+        : r(`Machine time: ${Number(q.billed)} min × ${rate2(q.rate)}/min${Number(q.billed)>Number(q.mins)?` <span class="meta">(minimum ${Number(q.billed)} min)</span>`:''}${j.is_trade?' <span class="pill go">trade rate</span>':''}`, money(q.machine))}
+      ${q.material?r('Material / item cost (charged separately)', money(q.material)):''}
+      ${q.design?r('Design / artwork prep', money(q.design)):''}
+      ${q.setup?r('Setup fee (custom job)', money(q.setup)):''}
+      <tr><td><strong>Quote</strong></td><td class="mono" style="text-align:right;"><strong>${money(q.total)}</strong></td></tr></table>`;
+  }
+  async function laserBasics(){
+    const [s, tiers, items] = await Promise.all([ api('GET','laser_settings?id=eq.1&select=*'), api('GET','laser_batch_tiers?select=*&order=min_qty'), api('GET','laser_items?select=*&order=sort_order,name') ]);
+    return { s: s[0], tiers, items };
+  }
+
+  async function pageLaser(){
+    const jobs = await api('GET', 'laser_jobs?select=id,job_no,title,quantity,status,quote_total,price_override,deposit_paid,amount_paid,enquiry_at,lead_source,clients(first_name,last_name,business_name)&order=enquiry_at.desc&limit=300');
+    const open = jobs.filter(j=>!['collected','lost'].includes(j.status));
+    const done = jobs.filter(j=>['collected','lost'].includes(j.status)).slice(0,30);
+    const line = j => { const due = Math.max(laserPrice(j) - j.deposit_paid - j.amount_paid, 0);
+      return `<a class="item" href="#/laserjob/${j.id}"><span><span class="t"><span class="mono">${esc(j.job_no)}</span> ${esc(j.title)}${j.quantity>1?' × '+j.quantity:''}</span>
+        <div class="meta">${esc(clientName(j.clients))} · ${fmtDate(j.enquiry_at)} · ${money(laserPrice(j))}${due && ['approved','file_prep','engraving','quality_check','ready'].includes(j.status)?' · <strong>'+money(due)+' due</strong>':''}</div></span>
+        <span class="pill ${j.status==='ready'?'ok':j.status==='lost'?'rush':'go'}">${esc(L_LABEL[j.status])}</span></a>`; };
+    app.innerHTML = `<h2 style="margin:4px 0 8px;">Laser engraving &amp; cutting</h2>${laserTabs('#/laser')}
+      ${L_STATUS.filter(([s])=>s!=='collected').map(([s,t])=>{ const g = open.filter(j=>j.status===s); return g.length ? `<div class="section-title">${t} · ${g.length}</div><div class="list">${g.map(line).join('')}</div>` : ''; }).join('') || '<div class="empty">No open laser jobs. Tap + New enquiry to add one.</div>'}
+      ${done.length?`<div class="section-title">Recently collected or lost</div><div class="list">${done.map(line).join('')}</div>`:''}`;
+  }
+
+  async function pageLaserNew(){
+    const B = await laserBasics();
+    let client = null;
+    app.innerHTML = `<h2 style="margin:4px 0 8px;">Laser engraving &amp; cutting</h2>${laserTabs('#/lasernew')}
+      <div class="card"><h2>1. Client</h2>
+        <div id="lc-picked" class="hidden"></div>
+        <div id="lc-find"><div class="field"><input type="text" id="lc-q" placeholder="Search by name, business, phone or client number"></div><div class="list" id="lc-res" style="margin-top:8px;"></div>
+          <button class="btn small" type="button" id="lc-newbtn" style="margin-top:8px;">+ New client</button></div>
+        <div id="lc-new" class="hidden"><div class="grid g3" style="margin-top:10px;">
+          <div class="field"><label>First name</label><input type="text" id="nc-first"></div>
+          <div class="field"><label>Surname</label><input type="text" id="nc-last"></div>
+          <div class="field"><label>Business (if any)</label><input type="text" id="nc-bus"></div>
+          <div class="field"><label>WhatsApp / phone</label><input type="tel" id="nc-phone"></div>
+          <div class="field"><label>Email</label><input type="email" id="nc-email"></div>
+          <div class="field"><label>Client type</label><select id="nc-seg">${L_SEGMENTS.map(([v,t])=>`<option value="${v}">${t}</option>`).join('')}</select></div></div>
+          <label class="check" style="margin-top:10px;"><input type="checkbox" id="nc-popia"> The client agreed that we may keep their details (POPIA)</label></div></div>
+      <div class="card"><h2>2. The job</h2><div class="grid g3">
+        <div class="field"><label>Where did they find us?</label><select id="lj-src">${L_SOURCES.map(([v,t])=>`<option value="${v}">${t}</option>`).join('')}</select></div>
+        <div class="field"><label>Service</label><select id="lj-svc">${L_SERVICES.map(([v,t])=>`<option value="${v}">${t}</option>`).join('')}</select></div>
+        <div class="field" id="lj-itembox"><label>Fixed-price item</label><select id="lj-item"><option value="">— choose —</option>${B.items.filter(i=>i.active).map(i=>`<option value="${i.id}">${esc(i.name)}</option>`).join('')}</select></div>
+        <div class="field" style="grid-column:1/-1;"><label>What are we making?</label><input type="text" id="lj-title" placeholder="e.g. 40 trophy plates, logo on brass"></div>
+        <div class="field"><label>Quantity</label><input type="number" min="1" id="lj-qty" value="1"></div>
+        <div class="field"><label>Machine minutes each</label><input type="number" step="0.1" min="0" id="lj-min" value="0"></div>
+        <div class="field"><label>Material</label><input type="text" id="lj-mat" placeholder="e.g. stainless steel tag"></div>
+        <div class="field"><label>Material / item cost each (R)</label><input type="number" step="0.01" min="0" id="lj-matc" value="0"></div>
+        <div class="field"><label>Design / artwork time (minutes)</label><input type="number" step="1" min="0" id="lj-des" value="0"><span class="note">Billed per ${B.s.design_block_min} minutes.</span></div>
+        <div class="field"><label>&nbsp;</label><label class="check"><input type="checkbox" id="lj-setup"> Custom job: add the setup fee</label></div></div>
+        <div class="field" style="margin-top:12px;"><label>Notes</label><textarea id="lj-notes"></textarea></div></div>
+      <div class="card"><h2>3. Quote</h2><div id="lj-quote"></div>
+        <div class="row" style="margin-top:12px;"><button class="btn" type="button" id="lj-save-e">Save as enquiry</button><button class="btn primary" type="button" id="lj-save-q">Save as quoted</button></div></div>`;
+    const isTrade = () => client ? (client.client_type==='trade' || String(client.segment||'').startsWith('trade_')) : String($('nc-seg').value).startsWith('trade_');
+    const read = () => ({ service:$('lj-svc').value, quantity:Math.max(1, parseInt($('lj-qty').value)||1), minutes_each:nOrNull($('lj-min').value)||0, material_cost_each:nOrNull($('lj-matc').value)||0,
+      design_minutes:nOrNull($('lj-des').value)||0, custom_setup:$('lj-setup').checked, is_trade:isTrade() });
+    const preview = () => { $('lj-itembox').classList.toggle('hidden', $('lj-svc').value!=='fixed_item'); const j = read(); $('lj-quote').innerHTML = quoteRows(laserQuote(B.s, B.tiers, j), j) +
+      (!B.s.design_rate_per_hour && j.design_minutes ? '<p class="note">The design rate per hour is not set yet (Prices & settings).</p>':'') + (j.custom_setup && B.s.setup_fee_custom==null ? '<p class="note">The setup fee is not set yet (Prices & settings).</p>':''); };
+    app.querySelectorAll('#lj-qty,#lj-min,#lj-matc,#lj-des,#lj-setup,#lj-svc,#nc-seg').forEach(el=>el.addEventListener('input', preview));
+    $('lj-item').addEventListener('change', ()=>{ const it = B.items.find(i=>i.id===$('lj-item').value); if (it){ $('lj-min').value = it.minutes; $('lj-matc').value = it.item_cost; if (!$('lj-title').value) $('lj-title').value = it.name; } preview(); });
+    const pick = c => { client = c; $('lc-find').classList.add('hidden'); $('lc-new').classList.add('hidden'); $('lc-picked').classList.remove('hidden');
+      $('lc-picked').innerHTML = `<div class="spread"><div><strong>${esc(clientName(c))}</strong><div class="meta"><span class="mono">${esc(c.client_no)}</span> · ${esc(lname(L_SEGMENTS, c.segment))}${c.phone_whatsapp?' · '+esc(c.phone_whatsapp):''}</div></div><button class="btn ghost small" type="button" id="lc-change">Change</button></div>`;
+      $('lc-change').addEventListener('click', ()=>{ client=null; $('lc-picked').classList.add('hidden'); $('lc-find').classList.remove('hidden'); preview(); });
+      if (c.source && L_SOURCES.some(s=>s[0]===c.source)) $('lj-src').value = c.source;
+      preview(); };
+    let t; $('lc-q').addEventListener('input', ()=>{ clearTimeout(t); t = setTimeout(async ()=>{
+      const q = $('lc-q').value.replace(/[,()*%]/g,' ').trim(); if (q.length < 2){ $('lc-res').innerHTML=''; return; }
+      const e = encodeURIComponent('*'+q+'*');
+      const rows = await api('GET', `clients?select=id,client_no,first_name,last_name,business_name,phone_whatsapp,segment,source,client_type&or=(first_name.ilike.${e},last_name.ilike.${e},business_name.ilike.${e},phone_whatsapp.ilike.${e},client_no.ilike.${e})&limit=8`);
+      $('lc-res').innerHTML = rows.length ? rows.map((c,i)=>`<button type="button" class="item" data-ci="${i}" style="width:100%;text-align:left;"><span><span class="t">${esc(clientName(c))}</span><div class="meta"><span class="mono">${esc(c.client_no)}</span>${c.phone_whatsapp?' · '+esc(c.phone_whatsapp):''}</div></span></button>`).join('') : '<p class="hint">No client found. Use + New client.</p>';
+      $('lc-res').querySelectorAll('[data-ci]').forEach(b=>b.addEventListener('click', ()=>pick(rows[b.dataset.ci])));
+    }, 300); });
+    $('lc-newbtn').addEventListener('click', ()=>{ $('lc-new').classList.toggle('hidden'); preview(); });
+    const save = async (status, btn) => {
+      if (!$('lj-title').value.trim()){ toast('Say what we are making.', true); return; }
+      if ($('lj-svc').value==='fixed_item' && !$('lj-item').value){ toast('Choose the fixed-price item.', true); return; }
+      btn.disabled = true;
+      try {
+        let cid = client && client.id;
+        if (!cid){
+          if ($('lc-new').classList.contains('hidden')){ toast('Choose a client, or add a new one.', true); btn.disabled=false; return; }
+          if (!$('nc-first').value.trim()){ toast('The client needs a first name.', true); btn.disabled=false; return; }
+          if (!$('nc-phone').value.trim() && !$('nc-email').value.trim()){ toast('Add a phone number or email so we can reach the client.', true); btn.disabled=false; return; }
+          if (!$('nc-popia').checked){ toast('Please confirm the client agreed that we may keep their details.', true); btn.disabled=false; return; }
+          const seg = $('nc-seg').value;
+          const r = await api('POST', 'clients?select=id', { first_name:$('nc-first').value.trim(), last_name:sOrNull($('nc-last').value), business_name:sOrNull($('nc-bus').value),
+            phone_whatsapp:sOrNull($('nc-phone').value), email:sOrNull($('nc-email').value), preferred_channel: $('nc-phone').value.trim() ? 'whatsapp' : 'email',
+            segment:seg, client_type: seg.startsWith('trade_') ? 'trade' : 'retail', source:$('lj-src').value, popia_consent:true, status:'lead' });
+          cid = r[0].id;
+        }
+        const j = read();
+        const r = await api('POST', 'laser_jobs?select=id,job_no', { client_id:cid, lead_source:$('lj-src').value, service:j.service, laser_item_id:$('lj-item').value||null,
+          title:$('lj-title').value.trim(), quantity:j.quantity, minutes_each:j.minutes_each, material:sOrNull($('lj-mat').value), material_cost_each:j.material_cost_each,
+          design_minutes:j.design_minutes, custom_setup:j.custom_setup, notes:sOrNull($('lj-notes').value), status });
+        toast('Saved as '+r[0].job_no+'.'); location.hash = '#/laserjob/'+r[0].id;
+      } catch(err){ toast(err.message, true); btn.disabled = false; }
+    };
+    $('lj-save-e').addEventListener('click', e=>save('enquiry', e.target));
+    $('lj-save-q').addEventListener('click', e=>save('quoted', e.target));
+    preview();
+  }
+
+  async function pageLaserJob(id){
+    const [rows, B] = await Promise.all([ api('GET', `laser_jobs?id=eq.${id}&select=*,clients(id,client_no,first_name,last_name,business_name,phone_whatsapp,email,segment),laser_items(name)`), laserBasics() ]);
+    const j = rows[0]; if (!j){ app.innerHTML = '<div class="card">Laser job not found.</div>'; return; }
+    const c = j.clients || {};
+    const priceOpen = ['enquiry','quoted'].includes(j.status);
+    const price = laserPrice(j), paid = Number(j.deposit_paid) + Number(j.amount_paid), due = Math.max(price - paid, 0);
+    const idx = L_STATUS.findIndex(s=>s[0]===j.status);
+    const next = j.status==='lost' || idx<0 || idx===L_STATUS.length-1 ? null : L_STATUS[idx+1];
+    const stored = { billed:j.billed_minutes, mins:j.machine_minutes, rate:j.rate_per_min, machine:Number(j.machine_charge), material:Number(j.material_charge), each:j.batch_price_each!=null?Number(j.batch_price_each):null, qty:j.quantity, design:Number(j.design_charge), setup:Number(j.setup_fee), total:Number(j.quote_total) };
+    const phone = String(c.phone_whatsapp||'').replace(/\D/g,'').replace(/^0/,'27');
+    const link = `${PICKUP_URL}?job=${encodeURIComponent(j.job_no)}&code=${encodeURIComponent(j.pickup_code)}`;
+    const quoteMsg = `Hi ${c.first_name||''}, thank you for your enquiry. Your quote for ${j.title}${j.quantity>1?' (×'+j.quantity+')':''} is ${money(price)} (ref ${j.job_no}). Reply YES to go ahead. – Infinity Sparkle Studios`;
+    const readyMsg = `Hi ${c.first_name||''}, your ${j.title} is ready for collection (ref ${j.job_no}).${due?' Balance due: '+money(due)+'.':''} Pickup note: ${link} – Infinity Sparkle Studios`;
+    const wa = msg => phone ? `https://wa.me/${phone}?text=${encodeURIComponent(msg)}` : null;
+    const mail = (subj, msg) => c.email ? `mailto:${encodeURIComponent(c.email)}?subject=${encodeURIComponent(subj)}&body=${encodeURIComponent(msg)}` : null;
+    const sendBtns = (msg, subj) => [wa(msg)?`<a class="btn small good" target="_blank" rel="noopener" href="${esc(wa(msg))}">WhatsApp</a>`:'', mail(subj,msg)?`<a class="btn small" href="${esc(mail(subj,msg))}">Email</a>`:'', `<button class="btn ghost small" type="button" data-copy="${esc(msg)}">Copy message</button>`].join('');
+    app.innerHTML = `<h2 style="margin:4px 0 8px;">Laser engraving &amp; cutting</h2>${laserTabs('')}
+      <div class="card"><div class="spread"><div><div class="meta mono">${esc(j.job_no)}</div><h2 style="font-size:22px;margin:2px 0;">${esc(j.title)}${j.quantity>1?' × '+j.quantity:''}</h2>
+        <div class="meta">${esc(clientName(c))} · <span class="mono">${esc(c.client_no||'')}</span> · ${esc(lname(L_SEGMENTS,c.segment))}${j.is_trade?' · <strong>trade</strong>':''} · found us via ${esc(lname(L_SOURCES,j.lead_source))}</div></div>
+        <span class="pill ${j.status==='ready'?'ok':j.status==='lost'?'rush':'go'}">${esc(L_LABEL[j.status])}</span></div>
+        <div class="track" style="margin-top:10px;">${L_STATUS.map(([s,t],i)=>`<span class="${j.status!=='lost'&&i<idx?'done':s===j.status?'now':''}">${t}</span>`).join('')}</div>
+        <div class="row" style="margin-top:12px;">${next?`<button class="btn primary" type="button" id="lj-next">Move to ${esc(next[1])}</button>`:''}
+          ${idx>0 && j.status!=='lost'?'<button class="btn ghost small" type="button" id="lj-back">Step back</button>':''}
+          ${['enquiry','quoted'].includes(j.status)?'<button class="btn ghost small" type="button" id="lj-lost">Mark as lost</button>':''}
+          ${j.status==='lost'?'<button class="btn small" type="button" id="lj-reopen">Reopen</button>':''}</div>
+        ${j.status==='quoted'?`<div class="sub" style="margin-top:12px;"><div class="meta">Send the quote</div><div class="row">${sendBtns(quoteMsg, 'Your quote '+j.job_no)}</div></div>`:''}
+        ${['ready','collected'].includes(j.status)?`<div class="sub" style="margin-top:12px;"><div class="meta">Pickup note for the client (opens in the ISS Sales App)</div><div class="row">${sendBtns(readyMsg, 'Ready for collection '+j.job_no)}<a class="btn ghost small" target="_blank" rel="noopener" href="${esc(link)}">Open pickup note</a></div></div>`:''}
+      </div>
+      <div class="card"><h2>Job details</h2>${priceOpen?'':'<p class="hint">The price was fixed when the client approved. To change it, use "Agreed price" below.</p>'}
+        <div class="grid g3">
+          <div class="field"><label>What are we making?</label><input type="text" id="ej-title" value="${esc(j.title)}"></div>
+          <div class="field"><label>Service</label><select id="ej-svc" ${priceOpen?'':'disabled'}>${L_SERVICES.map(([v,t])=>`<option value="${v}" ${j.service===v?'selected':''}>${t}</option>`).join('')}</select>${j.laser_items?'<span class="note">'+esc(j.laser_items.name)+'</span>':''}</div>
+          <div class="field"><label>Where did they find us?</label><select id="ej-src">${L_SOURCES.map(([v,t])=>`<option value="${v}" ${j.lead_source===v?'selected':''}>${t}</option>`).join('')}</select></div>
+          <div class="field"><label>Quantity</label><input type="number" min="1" id="ej-qty" value="${j.quantity}" ${priceOpen?'':'disabled'}></div>
+          <div class="field"><label>Machine minutes each</label><input type="number" step="0.1" min="0" id="ej-min" value="${j.minutes_each}" ${priceOpen?'':'disabled'}></div>
+          <div class="field"><label>Material</label><input type="text" id="ej-mat" value="${esc(j.material||'')}"></div>
+          <div class="field"><label>Material / item cost each (R)</label><input type="number" step="0.01" min="0" id="ej-matc" value="${j.material_cost_each}" ${priceOpen?'':'disabled'}></div>
+          <div class="field"><label>Design / artwork minutes</label><input type="number" min="0" id="ej-des" value="${j.design_minutes}" ${priceOpen?'':'disabled'}></div>
+          <div class="field"><label>&nbsp;</label><label class="check"><input type="checkbox" id="ej-setup" ${j.custom_setup?'checked':''} ${priceOpen?'':'disabled'}> Custom job: setup fee</label></div></div>
+        <div class="field" style="margin-top:12px;"><label>Notes</label><textarea id="ej-notes">${esc(j.notes||'')}</textarea></div>
+        <div class="section-title">Quote</div><div id="ej-quote">${quoteRows(stored, j)}</div>
+        <div class="grid g4" style="margin-top:12px;">
+          <div class="field"><label>Agreed price (R)</label><input type="number" step="0.01" min="0" id="ej-over" value="${j.price_override??''}" placeholder="${money(j.quote_total)}"><span class="note">Only if different from the quote.</span></div>
+          <div class="field"><label>Deposit paid (R)</label><input type="number" step="0.01" min="0" id="ej-dep" value="${j.deposit_paid}"></div>
+          <div class="field"><label>Other payments (R)</label><input type="number" step="0.01" min="0" id="ej-paid" value="${j.amount_paid}"></div>
+          <div class="field"><label>Balance due</label><div class="mono" style="font-size:18px;padding-top:8px;">${money(due)}</div></div></div>
+        <div class="section-title">Machine owner's share</div>
+        <div class="grid g3"><div class="field"><label>Actual machine minutes (all items)</label><input type="number" step="0.1" min="0" id="ej-act" value="${j.actual_machine_minutes??''}" placeholder="${j.machine_minutes??''} estimated"></div>
+          <div class="field"><label>Owner's share</label><div class="mono" style="padding-top:8px;">${j.owner_share!=null?money(j.owner_share)+' <span class="meta">at '+money(j.owner_rate_per_hour)+'/hour</span>':'<span class="meta">Added once engraving is done.</span>'}</div></div>
+          ${j.owner_share!=null?`<div class="field"><label>&nbsp;</label><label class="check"><input type="checkbox" id="ej-opaid" ${j.owner_paid?'checked':''}> Paid to the owner${j.owner_paid_on?' on '+fmtDate(j.owner_paid_on):''}</label></div>`:''}</div>
+        <div class="row" style="margin-top:14px;"><button class="btn primary" type="button" id="ej-save">Save</button></div></div>`;
+    const read = () => ({ service:$('ej-svc').value, quantity:Math.max(1, parseInt($('ej-qty').value)||1), minutes_each:nOrNull($('ej-min').value)||0, material_cost_each:nOrNull($('ej-matc').value)||0,
+      design_minutes:nOrNull($('ej-des').value)||0, custom_setup:$('ej-setup').checked, is_trade:j.is_trade });
+    if (priceOpen) app.querySelectorAll('#ej-qty,#ej-min,#ej-matc,#ej-des,#ej-setup,#ej-svc').forEach(el=>el.addEventListener('input', ()=>{ const x = read(); $('ej-quote').innerHTML = quoteRows(laserQuote(B.s, B.tiers, x), x); }));
+    app.querySelectorAll('[data-copy]').forEach(b=>b.addEventListener('click', async()=>{ try { await navigator.clipboard.writeText(b.dataset.copy); toast('Message copied.'); } catch(e){ prompt('Copy this message:', b.dataset.copy); } }));
+    const patch = async (body, msg) => { await api('PATCH', `laser_jobs?id=eq.${j.id}`, body); toast(msg); route(); };
+    $('ej-save').addEventListener('click', async e=>{
+      if (!$('ej-title').value.trim()){ toast('Say what we are making.', true); return; }
+      e.target.disabled = true;
+      try { const body = { title:$('ej-title').value.trim(), lead_source:$('ej-src').value, material:sOrNull($('ej-mat').value), notes:sOrNull($('ej-notes').value),
+          price_override:nOrNull($('ej-over').value), deposit_paid:nOrNull($('ej-dep').value)||0, amount_paid:nOrNull($('ej-paid').value)||0, actual_machine_minutes:nOrNull($('ej-act').value) };
+        if ($('ej-opaid')) body.owner_paid = $('ej-opaid').checked;
+        if (priceOpen) Object.assign(body, read()); delete body.is_trade;
+        await patch(body, 'Saved.'); } catch(err){ toast(err.message, true); e.target.disabled = false; }
+    });
+    if ($('lj-next')) $('lj-next').addEventListener('click', async e=>{
+      if (next[0]==='quality_check' && !$('ej-act').value && !confirm('Record the actual machine minutes first? Tap OK to use the estimate ('+(j.machine_minutes||0)+' min) for the owner\'s share, or Cancel to fill it in.')) return;
+      e.target.disabled = true;
+      try { await patch({ status:next[0], actual_machine_minutes:nOrNull($('ej-act').value) }, 'Moved to '+next[1]+'.'); } catch(err){ toast(err.message, true); e.target.disabled = false; } });
+    if ($('lj-back')) $('lj-back').addEventListener('click', async()=>{ try { await patch({ status:L_STATUS[idx-1][0] }, 'Moved back to '+L_STATUS[idx-1][1]+'.'); } catch(err){ toast(err.message, true); } });
+    if ($('lj-lost')) $('lj-lost').addEventListener('click', async()=>{ const why = prompt('Why was it lost? (price, timing, went elsewhere…)', ''); if (why===null) return; try { await patch({ status:'lost', lost_reason:sOrNull(why) }, 'Marked as lost.'); } catch(err){ toast(err.message, true); } });
+    if ($('lj-reopen')) $('lj-reopen').addEventListener('click', async()=>{ try { await patch({ status:'enquiry', lost_at:null, lost_reason:null }, 'Reopened.'); } catch(err){ toast(err.message, true); } });
+  }
+
+  async function pageLaserSettings(){
+    const [B, owner] = await Promise.all([ laserBasics(), api('GET', 'suppliers?supplier_type=eq.equipment_partner&select=id,supplier_no,name,phone,email&order=created_at&limit=1') ]);
+    const s = B.s, o = owner[0];
+    const num = (id, v, step='0.01') => `<input type="number" step="${step}" min="0" id="${id}" value="${v??''}">`;
+    const itemRow = (it,k) => `<tr data-it="${k}"><td><input type="text" data-if="name" value="${esc(it.name||'')}"></td><td><input type="number" step="0.1" min="0" data-if="minutes" value="${it.minutes??''}" style="width:90px;"></td>
+      <td><input type="number" step="0.01" min="0" data-if="item_cost" value="${it.item_cost??''}" style="width:100px;"></td><td class="mono" data-ip></td><td class="mono" data-itp></td>
+      <td><label class="check"><input type="checkbox" data-if="active" ${it.active!==false?'checked':''}> on sale</label></td></tr>`;
+    app.innerHTML = `<h2 style="margin:4px 0 8px;">Laser engraving &amp; cutting</h2>${laserTabs('#/laserset')}
+      <div class="card"><h2>Machine time</h2><div class="grid g4">
+        <div class="field"><label>Rate per minute (R)</label>${num('ls-rate', s.rate_per_min, '0.0001')}<span class="note" id="ls-hour"></span></div>
+        <div class="field"><label>Trade rate per minute (R)</label>${num('ls-trade', s.trade_rate_per_min, '0.0001')}<span class="note">Not decided yet. Empty = trade pays the normal rate.</span></div>
+        <div class="field"><label>Minimum charge (minutes)</label>${num('ls-min', s.min_minutes, '1')}</div>
+        <div class="field"><label>Owner's share per machine hour (R)</label>${num('ls-own', s.owner_rate_per_hour)}</div></div>
+        <div class="section-title">How the rate per minute is built up</div>
+        <div class="grid g4">
+          <div class="field"><label>Consumables &amp; electricity per hour (R)</label>${num('ls-cons', s.consumables_per_hour)}</div>
+          <div class="field"><label>My time per hour (R)</label>${num('ls-op', s.operator_per_hour)}</div>
+          <div class="field"><label>Overheads: rent, software, admin per hour (R)</label>${num('ls-ovh', s.overheads_per_hour)}</div>
+          <div class="field"><label>Profit margin (%)</label>${num('ls-mar', s.margin_pct)}</div></div>
+        <p class="hint" id="ls-sugg" style="margin-top:8px;"></p></div>
+      <div class="card"><h2>Design, setup and collection</h2><div class="grid g3">
+        <div class="field"><label>Design / artwork prep per hour (R)</label>${num('ls-des', s.design_rate_per_hour)}</div>
+        <div class="field"><label>Billed in blocks of (minutes)</label>${num('ls-blk', s.design_block_min, '1')}</div>
+        <div class="field"><label>Setup fee, custom jobs (R)</label>${num('ls-setup', s.setup_fee_custom)}</div></div>
+        <div class="field" style="margin-top:12px;"><label>Collection note on the client's pickup page</label><textarea id="ls-note">${esc(s.collection_note||'')}</textarea></div></div>
+      <div class="card"><h2>Batch marking: price per item</h2><p class="hint">Used for the Marking service. Empty = priced by machine time instead. Local shops: about R40–R50 per item for 1–10 items, about R20 for 30 or more.</p>
+        <table class="t"><thead><tr><th>From</th><th>To</th><th>Price per item (R)</th></tr></thead><tbody>${B.tiers.map((t,k)=>`<tr data-tier="${k}"><td class="mono">${t.min_qty}</td><td class="mono">${t.max_qty??'and more'}</td><td><input type="number" step="0.01" min="0" data-td value="${t.price_each??''}" placeholder="not set" style="width:110px;"></td></tr>`).join('')}</tbody></table></div>
+      <div class="card"><h2>Fixed-price items</h2><p class="hint">Price = minutes × rate per minute + item cost. No minimum charge.</p>
+        <div style="overflow:auto;"><table class="t"><thead><tr><th>Item</th><th>Minutes</th><th>Item cost (R)</th><th>Price</th><th>Trade price</th><th></th></tr></thead><tbody id="ls-items">${B.items.map(itemRow).join('')}</tbody></table></div>
+        <button class="btn small" type="button" id="ls-additem" style="margin-top:8px;">+ Add item</button></div>
+      <div class="card"><h2>Machine owner</h2>${o?`<div class="grid g3"><div class="field"><label>Name (supplier <span class="mono">${esc(o.supplier_no||'')}</span>)</label><input type="text" id="ls-oname" value="${esc(o.name)}"></div>
+        <div class="field"><label>Phone</label><input type="tel" id="ls-ophone" value="${esc(o.phone||'')}"></div><div class="field"><label>Email</label><input type="email" id="ls-oemail" value="${esc(o.email||'')}"></div></div>`:'<p class="hint">No machine owner supplier found.</p>'}</div>
+      <div class="row" style="margin-bottom:24px;"><button class="btn primary" type="button" id="ls-save">Save all</button></div>`;
+    const items = B.items.map(i=>({...i}));
+    const calc = () => {
+      if (!$('ls-rate')) { app.removeEventListener('input', calc); return; }
+      const rate = nOrNull($('ls-rate').value)||0, trade = nOrNull($('ls-trade').value);
+      const r2 = n => 'R ' + Number(n).toLocaleString('en-ZA', {minimumFractionDigits:2, maximumFractionDigits:2});
+      $('ls-hour').textContent = r2(rate*60)+' an hour · 15-minute minimum '+r2(rate*(nOrNull($('ls-min').value)||0));
+      const cost = (nOrNull($('ls-own').value)||0) + (nOrNull($('ls-cons').value)||0) + (nOrNull($('ls-op').value)||0) + (nOrNull($('ls-ovh').value)||0);
+      const perHour = cost * (1+(nOrNull($('ls-mar').value)||0)/100), sug = perHour/60;
+      $('ls-sugg').innerHTML = cost ? `Cost ${r2(cost)} an hour (owner's share + consumables + my time + overheads) × (1 + margin) = <strong>${r2(perHour)} an hour, ${r2(sug)} a minute</strong>. ${Math.abs(sug-rate)>0.00005?'<button class="btn small" type="button" id="ls-use">Use this rate</button>':'<span class="pill ok">This is the rate in use</span>'}` : 'Fill in the costs above to see what the rate per minute should be.';
+      if ($('ls-use')) $('ls-use').onclick = () => { $('ls-rate').value = sug.toFixed(4); calc(); };
+      $('ls-items').querySelectorAll('[data-it]').forEach(tr=>{ const m = nOrNull(tr.querySelector('[data-if=minutes]').value)||0, cst = nOrNull(tr.querySelector('[data-if=item_cost]').value)||0;
+        tr.querySelector('[data-ip]').textContent = money((m*rate+cst).toFixed(2)); tr.querySelector('[data-itp]').textContent = trade!=null ? money((m*trade+cst).toFixed(2)) : '—'; });
+    };
+    app.addEventListener('input', calc); calc();
+    $('ls-additem').addEventListener('click', ()=>{ items.push({ name:'', minutes:0, item_cost:0, active:true }); const tb = document.createElement('tbody'); tb.innerHTML = itemRow(items[items.length-1], items.length-1); $('ls-items').appendChild(tb.firstElementChild); calc(); });
+    $('ls-save').addEventListener('click', async e=>{
+      const b = e.target;
+      const rate = nOrNull($('ls-rate').value);
+      if (rate==null){ toast('The rate per minute is needed.', true); return; }
+      b.disabled = true;
+      try {
+        await api('PATCH', 'laser_settings?id=eq.1', { rate_per_min:rate, trade_rate_per_min:nOrNull($('ls-trade').value), min_minutes:Math.round(nOrNull($('ls-min').value)||0),
+          owner_rate_per_hour:nOrNull($('ls-own').value)||0, consumables_per_hour:nOrNull($('ls-cons').value), operator_per_hour:nOrNull($('ls-op').value),
+          overheads_per_hour:nOrNull($('ls-ovh').value), margin_pct:nOrNull($('ls-mar').value), design_rate_per_hour:nOrNull($('ls-des').value),
+          design_block_min:Math.max(1, Math.round(nOrNull($('ls-blk').value)||15)), setup_fee_custom:nOrNull($('ls-setup').value), collection_note:sOrNull($('ls-note').value) });
+        for (const tr of app.querySelectorAll('[data-tier]')){ const t = B.tiers[tr.dataset.tier]; const v = nOrNull(tr.querySelector('[data-td]').value); if (v !== (t.price_each==null?null:Number(t.price_each))) await api('PATCH', `laser_batch_tiers?id=eq.${t.id}`, { price_each:v }); }
+        for (const tr of app.querySelectorAll('[data-it]')){
+          const it = items[tr.dataset.it]; const body = { name:tr.querySelector('[data-if=name]').value.trim(), minutes:nOrNull(tr.querySelector('[data-if=minutes]').value)||0,
+            item_cost:nOrNull(tr.querySelector('[data-if=item_cost]').value)||0, active:tr.querySelector('[data-if=active]').checked };
+          if (!body.name) continue;
+          if (it.id) await api('PATCH', `laser_items?id=eq.${it.id}`, body); else await api('POST', 'laser_items', body);
+        }
+        if (o) await api('PATCH', `suppliers?id=eq.${o.id}`, { name:$('ls-oname').value.trim()||o.name, phone:sOrNull($('ls-ophone').value), email:sOrNull($('ls-oemail').value) });
+        toast('Laser settings saved. Open enquiries and quotes now use the new prices.'); route();
+      } catch(err){ toast(err.message, true); b.disabled = false; }
+    });
+  }
+
+  async function pageLaserOwner(){
+    const [rows, owner, totals] = await Promise.all([ rpc('laser_owner_statement', { p_months:12 }), api('GET', 'suppliers?supplier_type=eq.equipment_partner&select=name&limit=1'),
+      api('GET', 'laser_jobs?select=owner_share,owner_paid&owner_share=not.is.null') ]);
+    const name = (owner[0]||{}).name || 'Machine owner';
+    const monthName = d => new Date(d+'T12:00:00').toLocaleDateString('en-ZA', {month:'long', year:'numeric'});
+    const unpaidAll = totals.filter(x=>!x.owner_paid).reduce((a,x)=>a+Number(x.owner_share),0);
+    const paidAll = totals.filter(x=>x.owner_paid).reduce((a,x)=>a+Number(x.owner_share),0);
+    const pick = (rows.find(r=>Number(r.unpaid)>0.004) || rows[0] || {}).month;
+    app.innerHTML = `<h2 style="margin:4px 0 8px;">Laser engraving &amp; cutting</h2>${laserTabs('#/laserowner')}
+      <div class="tiles"><div class="tile"><div class="meta">Owed, not yet paid</div><div class="tv">${money(unpaidAll)||'R 0'}</div></div><div class="tile"><div class="meta">Paid to date</div><div class="tv">${money(paidAll)||'R 0'}</div></div></div>
+      <div class="card"><h2>${esc(name)}: monthly statement</h2>
+        <p class="hint">Owed = machine minutes ÷ 60 × the owner's rate per hour. Each job keeps the rate it was logged with, so a later rate change doesn't alter old jobs. Jobs count in the month the engraving was done.</p>
+        <div style="overflow:auto;"><table class="t"><thead><tr><th>Month</th><th>Jobs</th><th>Machine minutes</th><th>Owed</th><th>Paid</th><th></th></tr></thead><tbody>
+        ${rows.map(r=>`<tr><td><button class="btn ghost small" type="button" data-month="${r.month}">${esc(monthName(r.month))}</button></td><td class="mono">${r.jobs}</td><td class="mono">${Number(r.machine_minutes).toLocaleString('en-ZA')} <span class="meta">(${(r.machine_minutes/60).toFixed(1)} h)</span></td><td class="mono">${money(r.owed)}</td><td class="mono">${money(r.paid)}</td>
+          <td>${Number(r.owed)===0?'<span class="meta">—</span>':Number(r.unpaid)>0.004?'<span class="pill rush">Unpaid '+money(r.unpaid)+'</span>':'<span class="pill ok">Paid</span>'}</td></tr>`).join('')}</tbody></table></div></div>
+      <div class="card" id="lo-jobs"></div>`;
+    const showMonth = async m => {
+      const d = new Date(m+'T00:00:00'); const end = new Date(d.getFullYear(), d.getMonth()+1, 1);
+      const endIso = end.getFullYear()+'-'+String(end.getMonth()+1).padStart(2,'0')+'-01';
+      const js = await api('GET', `laser_jobs?select=id,job_no,title,quantity,machine_minutes,actual_machine_minutes,owner_rate_per_hour,owner_share,owner_paid,owner_paid_on,engraved_at,notes,clients(first_name,last_name,business_name)&owner_share=not.is.null&engraved_at=gte.${m}T00:00:00%2B02:00&engraved_at=lt.${endIso}T00:00:00%2B02:00&order=engraved_at`);
+      const unpaid = js.filter(x=>!x.owner_paid);
+      $('lo-jobs').innerHTML = `<div class="spread"><h2 style="margin:0;">Job log: ${esc(monthName(m))}</h2>${unpaid.length?`<button class="btn small primary" type="button" id="lo-payall">Mark ${unpaid.length} unpaid as paid (${money(unpaid.reduce((a,x)=>a+Number(x.owner_share),0))})</button>`:''}</div>
+        ${js.length?`<div style="overflow:auto;margin-top:10px;"><table class="t"><thead><tr><th>Date</th><th>Client</th><th>Job</th><th>Machine minutes</th><th>Rate / hour</th><th>Owed</th><th>Paid</th></tr></thead><tbody>${js.map(x=>`<tr>
+          <td>${fmtDate(x.engraved_at)}</td><td>${esc(clientName(x.clients))}</td><td><a href="#/laserjob/${x.id}"><span class="mono">${esc(x.job_no)}</span> ${esc(x.title)}</a></td>
+          <td class="mono">${x.actual_machine_minutes??x.machine_minutes}</td><td class="mono">${money(x.owner_rate_per_hour)}</td><td class="mono">${money(x.owner_share)}</td>
+          <td><label class="check"><input type="checkbox" data-opaid="${x.id}" ${x.owner_paid?'checked':''}> ${x.owner_paid_on?fmtDate(x.owner_paid_on):''}</label></td></tr>`).join('')}</tbody></table></div>`:'<p class="hint" style="margin-top:8px;">No laser jobs engraved in this month.</p>'}`;
+      $('lo-jobs').querySelectorAll('[data-opaid]').forEach(cb=>cb.addEventListener('change', async()=>{
+        try { await api('PATCH', `laser_jobs?id=eq.${cb.dataset.opaid}`, { owner_paid:cb.checked }); toast(cb.checked?'Marked as paid.':'Marked as not paid.'); route(); } catch(err){ toast(err.message, true); cb.checked = !cb.checked; } }));
+      if ($('lo-payall')) $('lo-payall').addEventListener('click', async e=>{
+        if (!confirm('Mark all '+unpaid.length+' unpaid jobs in '+monthName(m)+' as paid to the owner today?')) return;
+        e.target.disabled = true;
+        try { await api('PATCH', `laser_jobs?id=in.(${unpaid.map(x=>x.id).join(',')})`, { owner_paid:true }); toast('Marked as paid.'); route(); } catch(err){ toast(err.message, true); e.target.disabled = false; }
+      });
+    };
+    app.querySelectorAll('[data-month]').forEach(b=>b.addEventListener('click', ()=>showMonth(b.dataset.month).catch(e=>toast(e.message,true))));
+    if (pick) await showMonth(pick);
+  }
+
+  async function pageLaserReport(){
+    const now = today().slice(0,7);
+    app.innerHTML = `<h2 style="margin:4px 0 8px;">Laser engraving &amp; cutting</h2>${laserTabs('#/laserreport')}
+      <div class="row" style="margin-bottom:12px;"><div class="field"><label for="lr-m">Month</label><input type="month" id="lr-m" value="${now}"></div></div><div id="lr-out"><p class="hint">Loading…</p></div>`;
+    const load = async () => {
+      const [y, m] = $('lr-m').value.split('-').map(Number); if (!y) return;
+      const from = `${y}-${String(m).padStart(2,'0')}-01`; const last = new Date(y, m, 0).getDate(); const to = `${y}-${String(m).padStart(2,'0')}-${last}`;
+      const r = await rpc('laser_report', { p_from:from, p_to:to });
+      const tile = (l, v, n) => `<div class="tile"><div class="meta">${l}</div><div class="tv">${v}</div>${n?'<div class="meta">'+n+'</div>':''}</div>`;
+      const conv = r.quotes_sent ? Math.round(r.orders_won / r.quotes_sent * 100)+'% of quotes' : '';
+      $('lr-out').innerHTML = `<div class="tiles">${tile('Enquiries', r.enquiries)}${tile('Quotes sent', r.quotes_sent)}${tile('Orders won', r.orders_won, conv)}${tile('Lost', r.lost)}
+          ${tile('Laser revenue (collected)', money(r.revenue))}${tile('Value of orders won', money(r.won_value))}${tile('Average order', r.avg_order!=null?money(r.avg_order):'—')}
+          ${tile('Machine minutes', Number(r.machine_minutes).toLocaleString('en-ZA'), (r.machine_minutes/60).toFixed(1)+' hours')}${tile("Owner's share", money(r.owner_share))}${tile('Repeat clients', r.repeat_clients, 'of '+r.clients+' clients')}</div>
+        <div class="card"><h2>Enquiries by where they found us</h2>${r.by_source.length?'<table class="t"><thead><tr><th>Source</th><th>Enquiries</th><th>Won</th></tr></thead><tbody>'+r.by_source.map(x=>`<tr><td>${esc(lname(L_SOURCES,x.source))}</td><td class="mono">${x.enquiries}</td><td class="mono">${x.won}</td></tr>`).join('')+'</tbody></table>':'<p class="hint">No enquiries this month.</p>'}</div>
+        <div class="card"><h2>Orders won by client type</h2>${r.by_segment.length?'<table class="t"><thead><tr><th>Client type</th><th>Orders</th><th>Value</th></tr></thead><tbody>'+r.by_segment.map(x=>`<tr><td>${esc(x.segment==='not set'?'Not set':lname(L_SEGMENTS,x.segment))}</td><td class="mono">${x.jobs}</td><td class="mono">${money(x.revenue)}</td></tr>`).join('')+'</tbody></table>':'<p class="hint">No orders won this month.</p>'}</div>`;
+    };
+    $('lr-m').addEventListener('change', ()=>load().catch(e=>toast(e.message,true))); await load();
   }
 
   // ---------- Team (supervisor) ----------
